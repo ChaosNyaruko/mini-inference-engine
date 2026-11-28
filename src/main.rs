@@ -68,28 +68,27 @@ fn main() {
     // You can use print statements as follows for debugging, they'll be visible when running tests.
     eprintln!("Logs from your program will appear here!");
 
-    // TODO: Uncomment the code below to pass the first stage
-    // let args: Vec<String> = env::args().collect();
-    // if args[1] == "inspect" {
-    //     let tensors = load_tensors(&args[2]);
-    //     let mut names: Vec<&String> = tensors.keys().collect();
-    //     names.sort();
-    //     let summaries: Vec<serde_json::Value> = names
-    //         .iter()
-    //         .map(|name| {
-    //             let tensor = &tensors[*name];
-    //             let first = &tensor.values[..tensor.values.len().min(4)];
-    //             serde_json::json!({
-    //                 "name": name,
-    //                 "dtype": tensor.dtype,
-    //                 "shape": tensor.shape,
-    //                 "first": first,
-    //             })
-    //         })
-    //         .collect();
-    //     println!("{}", serde_json::to_string(&summaries).unwrap());
-    // } else {
-    //     eprintln!("Unknown command {}", args[1]);
-    //     process::exit(1);
-    // }
+    let args: Vec<String> = env::args().collect();
+    if args[1] == "inspect" {
+        let tensors = load_tensors(&args[2]);
+        let mut names: Vec<&String> = tensors.keys().collect();
+        names.sort();
+        let summaries: Vec<serde_json::Value> = names
+            .iter()
+            .map(|name| {
+                let tensor = &tensors[*name];
+                let first = &tensor.values[..tensor.values.len().min(4)];
+                serde_json::json!({
+                    "name": name,
+                    "dtype": tensor.dtype,
+                    "shape": tensor.shape,
+                    "first": first,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string(&summaries).unwrap());
+    } else {
+        eprintln!("Unknown command {}", args[1]);
+        process::exit(1);
+    }
 }
