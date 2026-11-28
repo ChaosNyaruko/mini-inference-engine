@@ -5,11 +5,41 @@ use std::fs;
 use std::process;
 
 /// One table of numbers from a safetensors file.
-#[allow(dead_code)]
+#[derive(Debug)]
 struct Tensor {
     dtype: String,
     shape: Vec<u64>,
     values: Vec<f32>,
+}
+
+fn vec_add(x: &[f32], y: &[f32], out: &mut [f32]) {
+    for (i, (a, b)) in x.iter().zip(y).enumerate() {
+        out[i] = a + b;
+    }
+}
+
+impl Tensor {
+    fn cols(&self) -> usize {
+        if self.shape.len() > 1 {
+            self.shape[1] as usize
+        } else {
+            // a single list/row
+            self.shape[0] as usize
+        }
+    }
+
+    fn get_row(&self, i: usize) -> &[f32] {
+        let cols = self.cols();
+        let rows = if self.shape.len() > 1 {
+            self.shape[0] as usize
+        } else {
+            1
+        };
+        if i >= rows {
+            panic!("get_row lines overflow!")
+        }
+        return &self.values[i * cols..(i + 1) * cols];
+    }
 }
 
 /// Reads every tensor in a safetensors file, with all of its numbers.
@@ -69,26 +99,46 @@ fn main() {
     eprintln!("Logs from your program will appear here!");
 
     let args: Vec<String> = env::args().collect();
-    if args[1] == "inspect" {
-        let tensors = load_tensors(&args[2]);
-        let mut names: Vec<&String> = tensors.keys().collect();
-        names.sort();
-        let summaries: Vec<serde_json::Value> = names
-            .iter()
-            .map(|name| {
-                let tensor = &tensors[*name];
-                let first = &tensor.values[..tensor.values.len().min(4)];
-                serde_json::json!({
-                    "name": name,
-                    "dtype": tensor.dtype,
-                    "shape": tensor.shape,
-                    "first": first,
+    match args[1].as_str() {
+        "embed" => {
+            let tensors = load_tensors(&args[2]);
+            let wte = tensors.get("wte.weight").unwrap();
+            let wpe = tensors.get("wpe.weight").unwrap();
+            let ids = fs::read(&args[3]).unwrap();
+            let ids: Vec<usize> = serde_json::from_slice(&ids).unwrap();
+            let mut x: Vec<_> = vec![vec![0.0; wpe.cols()]; ids.len()];
+            for (pos, id) in ids.iter().enumerate() {
+                let embedded = &mut x[pos];
+                let pos_row = wpe.get_row(pos);
+                let token_row = wte.get_row(*id);
+                vec_add(pos_row, token_row, embedded);
+            }
+            let x = serde_json::json!(x);
+            println!("{}", x);
+            // eprintln!("{:?}, {:?}, {:?}", ids, wte, wpe);
+        }
+        "inspect" => {
+            let tensors = load_tensors(&args[2]);
+            let mut names: Vec<&String> = tensors.keys().collect();
+            names.sort();
+            let summaries: Vec<serde_json::Value> = names
+                .iter()
+                .map(|name| {
+                    let tensor = &tensors[*name];
+                    let first = &tensor.values[..tensor.values.len().min(4)];
+                    serde_json::json!({
+                        "name": name,
+                        "dtype": tensor.dtype,
+                        "shape": tensor.shape,
+                        "first": first,
+                    })
                 })
-            })
-            .collect();
-        println!("{}", serde_json::to_string(&summaries).unwrap());
-    } else {
-        eprintln!("Unknown command {}", args[1]);
-        process::exit(1);
+                .collect();
+            println!("{}", serde_json::to_string(&summaries).unwrap());
+        }
+        unknown => {
+            eprintln!("Unknown command {}", args[1]);
+            process::exit(1);
+        }
     }
 }
