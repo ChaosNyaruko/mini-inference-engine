@@ -13,30 +13,23 @@ struct Tensor {
 }
 
 fn vec_add(x: &[f32], y: &[f32], out: &mut [f32]) {
-    for (i, (a, b)) in x.iter().zip(y).enumerate() {
-        out[i] = a + b;
+    debug_assert_eq!(x.len(), y.len());
+    debug_assert_eq!(out.len(), y.len());
+    for ((o, a), b) in out.iter_mut().zip(x).zip(y) {
+        *o = a + b;
     }
 }
 
 impl Tensor {
     fn cols(&self) -> usize {
-        if self.shape.len() > 1 {
-            self.shape[1] as usize
-        } else {
-            // a single list/row
-            self.shape[0] as usize
-        }
+        *self.shape.last().unwrap() as usize
     }
 
     fn get_row(&self, i: usize) -> &[f32] {
         let cols = self.cols();
-        let rows = if self.shape.len() > 1 {
-            self.shape[0] as usize
-        } else {
-            1
-        };
+        let rows = self.values.len() / cols;
         if i >= rows {
-            panic!("get_row lines overflow!")
+            panic!("row {i} out of range: {rows} lines total!")
         }
         return &self.values[i * cols..(i + 1) * cols];
     }
@@ -104,17 +97,21 @@ fn main() {
             let tensors = load_tensors(&args[2]);
             let wte = tensors.get("wte.weight").unwrap();
             let wpe = tensors.get("wpe.weight").unwrap();
+            let n_embed = wpe.cols();
             let ids = fs::read(&args[3]).unwrap();
             let ids: Vec<usize> = serde_json::from_slice(&ids).unwrap();
-            let mut x: Vec<_> = vec![vec![0.0; wpe.cols()]; ids.len()];
-            for (pos, id) in ids.iter().enumerate() {
-                let embedded = &mut x[pos];
+            let mut x: Vec<f32> = vec![0.0f32; ids.len() * n_embed];
+            for (pos, &id) in ids.iter().enumerate() {
+                let start = pos * n_embed;
+                let stop = (pos + 1) * n_embed;
+                let embedded = &mut x[start..stop];
                 let pos_row = wpe.get_row(pos);
-                let token_row = wte.get_row(*id);
+                let token_row = wte.get_row(id);
                 vec_add(pos_row, token_row, embedded);
             }
-            let x = serde_json::json!(x);
-            println!("{}", x);
+            let x_json: Vec<&[f32]> = x.chunks(n_embed).collect();
+            let x_json = serde_json::json!(x_json);
+            println!("{}", x_json);
             // eprintln!("{:?}, {:?}, {:?}", ids, wte, wpe);
         }
         "inspect" => {
