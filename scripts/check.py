@@ -108,10 +108,46 @@ def attn_bx7():
     return files, args, expected
 
 
+def block_vb8():
+    # ln_1 has weight [1, 1] and bias [0, 0], and the attention weights copy each
+    # row into its query, key, and value. The file also holds ln_2 and the MLP,
+    # all zeros, as the course's tester writes them; this stage ignores them.
+    copy = [1, 0, 1, 0, 1, 0,
+            0, 1, 0, 1, 0, 1]
+    tensors = {}
+    for layer in range(2):  # config says n_layer 2; the command runs layer 0
+        h = f"h.{layer}"
+        tensors |= {
+            f"{h}.ln_1.weight": ([2], [1, 1]),
+            f"{h}.ln_1.bias": ([2], [0, 0]),
+            f"{h}.attn.c_attn.weight": ([2, 6], copy),
+            f"{h}.attn.c_attn.bias": ([6], [0] * 6),
+            f"{h}.attn.c_proj.weight": ([2, 2], [1, 0, 0, 1]),
+            f"{h}.attn.c_proj.bias": ([2], [0, 0]),
+            f"{h}.ln_2.weight": ([2], [0, 0]),
+            f"{h}.ln_2.bias": ([2], [0, 0]),
+            f"{h}.mlp.c_fc.weight": ([2, 8], [0] * 16),
+            f"{h}.mlp.c_fc.bias": ([8], [0] * 8),
+            f"{h}.mlp.c_proj.weight": ([8, 2], [0] * 16),
+            f"{h}.mlp.c_proj.bias": ([2], [0, 0]),
+        }
+    files = {
+        "model.safetensors": safetensors(tensors),
+        "config.json": config(n_embd=2, n_head=1, n_layer=2),
+        "input.json": "[[1, 2]]",
+    }
+    args = ["block", "model.safetensors", "config.json", "0", "input.json"]
+    # layer norm gives [-0.5, 0.5] / sqrt(0.25 + 1e-5), about [-1, 1];
+    # the row attends only to itself, so [1, 2] + [-1, 1]
+    expected = [[0.0, 3.0]]
+    return files, args, expected
+
+
 CASES = {
     "embed-pq6": embed_pq6,
     "attn-mo0": attn_mo0,
     "attn-bx7": attn_bx7,
+    "block-vb8": block_vb8,
 }
 
 # ---------------------------------------------------------------- runner
