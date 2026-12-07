@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-#[allow(unused_imports)]
 use std::env;
 use std::fs;
 use std::process;
@@ -51,7 +50,9 @@ fn mat_mul(x: &[f32], y: &[f32], out: &mut [f32], a: usize, m: usize, n: usize) 
 }
 
 fn _mat_scale(out: &mut [f32], scale: f32) {
-    let _ = out.iter().map(|&x| x / scale);
+    for x in out.iter_mut() {
+        *x /= scale;
+    }
 }
 
 // fn vec_mul_mat_inplace(out: &mut [f32], w: &[f32], m: usize) {
@@ -97,7 +98,6 @@ impl Tensor {
 }
 
 /// Reads every tensor in a safetensors file, with all of its numbers.
-#[allow(dead_code)]
 fn load_tensors(path: &str) -> HashMap<String, Tensor> {
     let file = fs::read(path).unwrap();
     let header_len = u64::from_le_bytes(file[0..8].try_into().unwrap()) as usize;
@@ -160,7 +160,7 @@ fn main() {
             let config: serde_json::Map<String, serde_json::Value> =
                 serde_json::from_slice(&config).unwrap();
 
-            let idx = usize::from_str_radix(&args[4], 10).unwrap();
+            let idx: usize = args[4].parse().unwrap();
             let input = fs::read(&args[5]).unwrap();
             let input: Vec<Vec<f32>> = serde_json::from_slice(&input).unwrap();
             let n = input.len();
@@ -168,22 +168,10 @@ fn main() {
             debug_assert_eq!(input[0].len(), n_embd);
             let input: Vec<f32> = input.into_iter().flatten().collect();
             let mut out = vec![0.0f32; n * n_embd];
-            let c_atten_weight = &tensors
-                .get(&format!("h.{}.attn.c_attn.weight", idx))
-                .unwrap()
-                .values;
-            let c_atten_bias = &tensors
-                .get(&format!("h.{}.attn.c_attn.bias", idx))
-                .unwrap()
-                .values;
-            let c_proj_weight = &tensors
-                .get(&format!("h.{}.attn.c_proj.weight", idx))
-                .unwrap()
-                .values;
-            let c_proj_bias = &tensors
-                .get(&format!("h.{}.attn.c_proj.bias", idx))
-                .unwrap()
-                .values;
+            let c_atten_weight = weight(&tensors, &format!("h.{}.attn.c_attn.weight", idx));
+            let c_atten_bias = weight(&tensors, &format!("h.{}.attn.c_attn.bias", idx));
+            let c_proj_weight = weight(&tensors, &format!("h.{}.attn.c_proj.weight", idx));
+            let c_proj_bias = weight(&tensors, &format!("h.{}.attn.c_proj.bias", idx));
             calc_attention(
                 &input,
                 c_atten_weight,
@@ -201,15 +189,13 @@ fn main() {
             let tensors = load_tensors(&args[2]);
             let ids = fs::read(&args[3]).unwrap();
             let ids: Vec<usize> = serde_json::from_slice(&ids).unwrap();
-            let wpe = tensors.get("wpe.weight").unwrap();
+            let wpe = tensor(&tensors, "wpe.weight");
+            let wte = tensor(&tensors, "wte.weight");
+            let out = embedding(wte, wpe, &ids);
             let n_embd = wpe.cols();
-            let mut out: Vec<f32> = vec![0.0f32; ids.len() * n_embd];
-            embedding(&tensors, ids, &mut out);
-
-            let out: Vec<&[f32]> = out.chunks(n_embd).collect();
-            let x_json = serde_json::json!(out);
+            let rows: Vec<&[f32]> = out.chunks(n_embd).collect();
+            let x_json = serde_json::json!(rows);
             println!("{}", x_json);
-            // eprintln!("{:?}, {:?}, {:?}", ids, wte, wpe);
         }
         "inspect" => {
             let tensors = load_tensors(&args[2]);
@@ -240,7 +226,7 @@ fn main() {
 fn calc_attention(
     embeddings: &[f32],     //  n x n_embd
     c_atten_weight: &[f32], //  n_embd x 3*n_embd
-    c_atten_bias: &[f32],   //  1       x 1*n_embd
+    c_atten_bias: &[f32],   //  1      x 3*n_embd
     c_proj_weight: &[f32],  //  n_embd x n_embd
     c_proj_bias: &[f32],    //  1 x embed
     n_embd: usize,
@@ -259,36 +245,44 @@ fn calc_attention(
     for i in 0..n {
         let row = get_row(i);
         let q_i = &row[0..n_embd];
-        let mut attn = Vec::with_capacity(i + 1);
+        let mut scores = Vec::with_capacity(i + 1);
         // causal attention
         for j in 0..=i {
             let k_j = &get_row(j)[n_embd..2 * n_embd];
-            attn.push(dot_product(q_i, k_j) / ((n_embd as f32).sqrt()));
+            scores.push(dot_product(q_i, k_j) / ((n_embd as f32).sqrt()));
         }
-        let softmaxed = softmax(&attn);
+        let weights = softmax(&scores);
         let mut out_i = vec![0.0f32; n_embd];
-        for (j, &w) in softmaxed.iter().enumerate() {
+        for (j, &w) in weights.iter().enumerate() {
             let v_j = &get_row(j)[2 * n_embd..3 * n_embd];
             for (o, &v) in out_i.iter_mut().zip(v_j) {
                 *o += w * v;
             }
         }
         // col(v) x n_embd
-        let res_i = &mut out[i * n_embd..(i + 1) * n_embd];
-        vec_mul_mat(&out_i, c_proj_weight, res_i, n_embd);
-        vec_add_inplace(c_proj_bias, res_i);
+        let attn_i = &mut out[i * n_embd..(i + 1) * n_embd];
+        vec_mul_mat(&out_i, c_proj_weight, attn_i, n_embd);
+        vec_add_inplace(c_proj_bias, attn_i);
     }
 }
-fn embedding(tensors: &HashMap<String, Tensor>, ids: Vec<usize>, out: &mut [f32]) {
-    let wte = tensors.get("wte.weight").unwrap();
-    let wpe = tensors.get("wpe.weight").unwrap();
+
+fn embedding(wte: &Tensor, wpe: &Tensor, ids: &[usize]) -> Vec<f32> {
     let n_embd = wpe.cols();
-    for (pos, &id) in ids.iter().enumerate() {
-        let start = pos * n_embd;
-        let stop = (pos + 1) * n_embd;
-        let embedded = &mut out[start..stop];
+    let mut out = vec![0.0f32; ids.len() * n_embd];
+    for (pos, (&id, row)) in ids.iter().zip(out.chunks_exact_mut(n_embd)).enumerate() {
         let pos_row = wpe.get_row(pos);
         let token_row = wte.get_row(id);
-        vec_add(pos_row, token_row, embedded);
+        vec_add(pos_row, token_row, row);
     }
+    out
+}
+
+fn weight<'a>(tensors: &'a HashMap<String, Tensor>, name: &str) -> &'a [f32] {
+    &tensor(tensors, name).values
+}
+
+fn tensor<'a>(tensors: &'a HashMap<String, Tensor>, name: &str) -> &'a Tensor {
+    tensors
+        .get(name)
+        .unwrap_or_else(|| panic!("missing tensor {name}"))
 }
