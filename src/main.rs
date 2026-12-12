@@ -55,20 +55,21 @@ fn _mat_scale(out: &mut [f32], scale: f32) {
     }
 }
 
-// fn vec_mul_mat_inplace(out: &mut [f32], w: &[f32], m: usize) {
-//     for (i, &out_i) in out.iter().enumerate() {
-//         let w_row = &w[i * m..(i + 1) * m];
-//         for (o, &w_j) in out.iter_mut().zip(w_row) {
-//             *o += out_i * w_j
-//         }
-//     }
-// }
-
 // out = out + y
 fn vec_add_inplace(y: &[f32], out: &mut [f32]) {
     debug_assert_eq!(out.len(), y.len());
     for (o, b) in out.iter_mut().zip(y) {
         *o += b;
+    }
+}
+
+// x: n * a
+// w: a * m
+// b: 1 * m
+fn linear(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32], n: usize, a: usize, m: usize) {
+    mat_mul(x, w, out, n, a, m);
+    for i in 0..n {
+        vec_add_inplace(b, &mut out[i * m..(i + 1) * m]);
     }
 }
 
@@ -165,6 +166,7 @@ fn main() {
             let input: Vec<Vec<f32>> = serde_json::from_slice(&input).unwrap();
             let n = input.len();
             let n_embd = config.get("n_embd").unwrap().as_u64().unwrap() as usize;
+            let n_head = config.get("n_head").unwrap().as_u64().unwrap() as usize;
             debug_assert_eq!(input[0].len(), n_embd);
             let input: Vec<f32> = input.into_iter().flatten().collect();
             let mut out = vec![0.0f32; n * n_embd];
@@ -179,6 +181,7 @@ fn main() {
                 c_proj_weight,
                 c_proj_bias,
                 n_embd,
+                n_head,
                 &mut out,
             );
             let res: Vec<&[f32]> = out.chunks(n_embd).collect();
@@ -230,39 +233,55 @@ fn calc_attention(
     c_proj_weight: &[f32],  //  n_embd x n_embd
     c_proj_bias: &[f32],    //  1 x embed
     n_embd: usize,
-    out: &mut [f32], // rows x n_embd
+    n_head: usize,
+    attn: &mut [f32], // rows x n_embd
 ) {
-    out.fill(0.0);
-    let n = out.len() / n_embd;
+    attn.fill(0.0);
+    let n = attn.len() / n_embd;
     let mut qkv = vec![0.0f32; n * 3 * n_embd];
-    // TODO: we should cal line by line for kvcache, not the total matrix operation here.
-    mat_mul(embeddings, c_atten_weight, &mut qkv, n, n_embd, n_embd * 3);
-    let m = 3 * n_embd;
-    for i in 0..n {
-        vec_add_inplace(c_atten_bias, &mut qkv[i * m..(i + 1) * m]);
-    }
+    linear(
+        embeddings,
+        c_atten_weight,
+        c_atten_bias,
+        &mut qkv,
+        n,
+        n_embd,
+        n_embd * 3,
+    );
     let get_row = |i| &qkv[i * (3 * n_embd)..(i + 1) * (3 * n_embd)];
+    let head_size = n_embd / n_head;
     for i in 0..n {
-        let row = get_row(i);
-        let q_i = &row[0..n_embd];
-        let mut scores = Vec::with_capacity(i + 1);
-        // causal attention
-        for j in 0..=i {
-            let k_j = &get_row(j)[n_embd..2 * n_embd];
-            scores.push(dot_product(q_i, k_j) / ((n_embd as f32).sqrt()));
-        }
-        let weights = softmax(&scores);
-        let mut out_i = vec![0.0f32; n_embd];
-        for (j, &w) in weights.iter().enumerate() {
-            let v_j = &get_row(j)[2 * n_embd..3 * n_embd];
-            for (o, &v) in out_i.iter_mut().zip(v_j) {
-                *o += w * v;
+        let mut out_i = vec![0.0f32; n_embd]; // after V before c_proj
+        for h in 0..n_head {
+            let out_i_h = &mut out_i[h * head_size..(h + 1) * head_size];
+            let row = get_row(i);
+            let q_i_h = &row[h * head_size..(h + 1) * head_size];
+            let mut scores = Vec::with_capacity(i + 1);
+            // causal attention
+            for j in 0..=i {
+                let k_j_h = &get_row(j)[(n_embd + h * head_size)..(n_embd + (h + 1) * head_size)];
+                scores.push(dot_product(q_i_h, k_j_h) / ((head_size as f32).sqrt()));
+            }
+            let weights = softmax(&scores);
+            for (j, &w) in weights.iter().enumerate() {
+                let v_j_h =
+                    &get_row(j)[(2 * n_embd + h * head_size)..(2 * n_embd + (h + 1) * head_size)];
+                for (o, &v) in out_i_h.iter_mut().zip(v_j_h) {
+                    *o += w * v;
+                }
             }
         }
         // col(v) x n_embd
-        let attn_i = &mut out[i * n_embd..(i + 1) * n_embd];
-        vec_mul_mat(&out_i, c_proj_weight, attn_i, n_embd);
-        vec_add_inplace(c_proj_bias, attn_i);
+        let attn_i = &mut attn[i * n_embd..(i + 1) * n_embd];
+        linear(
+            &out_i,
+            c_proj_weight,
+            c_proj_bias,
+            attn_i,
+            1,
+            n_embd,
+            n_embd,
+        );
     }
 }
 
