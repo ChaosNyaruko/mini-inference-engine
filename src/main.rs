@@ -11,6 +11,27 @@ struct Tensor {
     values: Vec<f32>,
 }
 
+// a single head layer norm
+fn layer_norm(row: &[f32], w: &[f32], b: &[f32], n_embd: usize) -> Vec<f32> {
+    assert_eq!(row.len(), n_embd);
+    assert_eq!(w.len(), n_embd);
+    assert_eq!(b.len(), n_embd);
+    let mut out = vec![0f32; n_embd];
+    let mean = row.iter().sum::<f32>() / (row.len() as f32);
+    let var: f32 = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / row.len() as f32;
+    let ln_x: Vec<f32> = row
+        .iter()
+        .map(|v| (v - mean) / (var + 0.00001).sqrt())
+        .collect();
+    assert_eq!(ln_x.len(), n_embd);
+    // linear(&ln_x, w, b, &mut out, 1, h_size, h_size);
+    for ((o, lnx), scale) in out.iter_mut().zip(ln_x).zip(w) {
+        *o = lnx * scale
+    }
+    vec_add_inplace(b, &mut out);
+    out
+}
+
 // TODO: we might no need copy here
 fn softmax(values: &[f32]) -> Vec<f32> {
     let max = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -20,14 +41,14 @@ fn softmax(values: &[f32]) -> Vec<f32> {
 }
 
 fn dot_product(x: &[f32], y: &[f32]) -> f32 {
-    debug_assert_eq!(x.len(), y.len());
+    assert_eq!(x.len(), y.len());
     x.iter().zip(y).map(|(&a, &b)| a * b).sum()
 }
 
 // x:  [1, n] W: [n, m]
 // out [1, m]
 fn vec_mul_mat(x: &[f32], w: &[f32], out: &mut [f32], m: usize) {
-    debug_assert_eq!(x.len(), w.len() / m);
+    assert_eq!(x.len(), w.len() / m);
     out.fill(0.0);
     for (i, &x_i) in x.iter().enumerate() {
         let w_row = &w[i * m..(i + 1) * m];
@@ -40,7 +61,7 @@ fn vec_mul_mat(x: &[f32], w: &[f32], out: &mut [f32], m: usize) {
 // x:   [a, m] e.g. m = 768
 // y:   [m, n]
 fn mat_mul(x: &[f32], y: &[f32], out: &mut [f32], a: usize, m: usize, n: usize) {
-    debug_assert_eq!(x.len() / a, m);
+    assert_eq!(x.len() / a, m);
     out.fill(0.0);
     for i in 0..a {
         let x_i = &x[i * m..(i + 1) * m];
@@ -57,7 +78,7 @@ fn _mat_scale(out: &mut [f32], scale: f32) {
 
 // out = out + y
 fn vec_add_inplace(y: &[f32], out: &mut [f32]) {
-    debug_assert_eq!(out.len(), y.len());
+    assert_eq!(out.len(), y.len());
     for (o, b) in out.iter_mut().zip(y) {
         *o += b;
     }
@@ -76,8 +97,8 @@ fn linear(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32], n: usize, a: usize, 
 // out = x + y
 fn vec_add(x: &[f32], y: &[f32], out: &mut [f32]) {
     out.fill(0.0);
-    debug_assert_eq!(x.len(), y.len());
-    debug_assert_eq!(out.len(), y.len());
+    assert_eq!(x.len(), y.len());
+    assert_eq!(out.len(), y.len());
     for ((o, a), b) in out.iter_mut().zip(x).zip(y) {
         *o = a + b;
     }
@@ -155,6 +176,50 @@ fn main() {
 
     let args: Vec<String> = env::args().collect();
     match args[1].as_str() {
+        "block" => {
+            // TODO: do not repeat yourself
+            let tensors = load_tensors(&args[2]);
+            let config = fs::read(&args[3]).unwrap();
+            let config: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(&config).unwrap();
+            let idx: usize = args[4].parse().unwrap();
+            let input = fs::read(&args[5]).unwrap();
+            let input: Vec<Vec<f32>> = serde_json::from_slice(&input).unwrap();
+            let n = input.len();
+            let n_embd = config.get("n_embd").unwrap().as_u64().unwrap() as usize;
+            let n_head = config.get("n_head").unwrap().as_u64().unwrap() as usize;
+            assert_eq!(input[0].len(), n_embd);
+            let input: Vec<f32> = input.into_iter().flatten().collect();
+            let mut out = vec![0.0f32; n * n_embd];
+            let c_atten_weight = weight(&tensors, &format!("h.{}.attn.c_attn.weight", idx));
+            let c_atten_bias = weight(&tensors, &format!("h.{}.attn.c_attn.bias", idx));
+            let c_proj_weight = weight(&tensors, &format!("h.{}.attn.c_proj.weight", idx));
+            let c_proj_bias = weight(&tensors, &format!("h.{}.attn.c_proj.bias", idx));
+            let mut lay_out = Vec::with_capacity(n_embd * n);
+            let ln1_w = weight(&tensors, &format!("h.{}.ln_{}.weight", idx, 1));
+            let ln1_b = weight(&tensors, &format!("h.{}.ln_{}.bias", idx, 1));
+            for (i, x) in input.chunks_exact(n_embd).enumerate() {
+                assert_eq!(lay_out.len(), i * n_embd, "line: {i}");
+                lay_out.extend(layer_norm(&x, ln1_w, ln1_b, n_embd));
+            }
+            assert_eq!(lay_out.len(), n * n_embd);
+            calc_attention(
+                &lay_out,
+                c_atten_weight,
+                c_atten_bias,
+                c_proj_weight,
+                c_proj_bias,
+                n_embd,
+                n_head,
+                &mut out,
+            );
+            for (i, row) in input.chunks_exact(n_embd).enumerate() {
+                vec_add_inplace(row, &mut out[i * n_embd..(i + 1) * n_embd]);
+            }
+            let res: Vec<&[f32]> = out.chunks(n_embd).collect();
+            let res = serde_json::json!(res);
+            println!("{}", res);
+        }
         "attn" => {
             let tensors = load_tensors(&args[2]);
             let config = fs::read(&args[3]).unwrap();
@@ -167,7 +232,7 @@ fn main() {
             let n = input.len();
             let n_embd = config.get("n_embd").unwrap().as_u64().unwrap() as usize;
             let n_head = config.get("n_head").unwrap().as_u64().unwrap() as usize;
-            debug_assert_eq!(input[0].len(), n_embd);
+            assert_eq!(input[0].len(), n_embd);
             let input: Vec<f32> = input.into_iter().flatten().collect();
             let mut out = vec![0.0f32; n * n_embd];
             let c_atten_weight = weight(&tensors, &format!("h.{}.attn.c_attn.weight", idx));

@@ -347,6 +347,7 @@ def run_case(name, build):
     result = subprocess.run(
         [str(PROGRAM), *args], cwd=case_dir, input=stdin, capture_output=True, text=True
     )
+    # sys.exit(result.returncode)
     if result.returncode != 0:
         # stderr starts with cargo's build output; the program's own errors are at the end
         tail = "\n".join(result.stderr.strip().splitlines()[-5:])
