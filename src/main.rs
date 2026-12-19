@@ -202,13 +202,9 @@ fn main() {
             let c_atten_bias = weight(&tensors, &format!("h.{}.attn.c_attn.bias", idx));
             let c_proj_weight = weight(&tensors, &format!("h.{}.attn.c_proj.weight", idx));
             let c_proj_bias = weight(&tensors, &format!("h.{}.attn.c_proj.bias", idx));
-            let mut lay_out = Vec::with_capacity(n_embd * n);
             let ln1_w = weight(&tensors, &format!("h.{}.ln_{}.weight", idx, 1));
             let ln1_b = weight(&tensors, &format!("h.{}.ln_{}.bias", idx, 1));
-            for (i, x) in input.chunks_exact(n_embd).enumerate() {
-                assert_eq!(lay_out.len(), i * n_embd, "line: {i}");
-                lay_out.extend(layer_norm(&x, ln1_w, ln1_b, n_embd));
-            }
+            let lay_out = ln(&input, ln1_w, ln1_b, n_embd);
             assert_eq!(lay_out.len(), n * n_embd);
             calc_attention(
                 &lay_out,
@@ -221,38 +217,26 @@ fn main() {
                 &mut out,
             );
             // residual connection
-            for (i, row) in input.chunks_exact(n_embd).enumerate() {
-                vec_add_inplace(row, &mut out[i * n_embd..(i + 1) * n_embd]);
-            }
+            residual(&input, &mut out, n_embd);
+
+            //  the MLP part
+            let input = out;
             let ln2_w = weight(&tensors, &format!("h.{}.ln_{}.weight", idx, 2));
             let ln2_b = weight(&tensors, &format!("h.{}.ln_{}.bias", idx, 2));
             let mlp_c_fc_weight = weight(&tensors, &format!("h.{}.mlp.c_fc.weight", idx,));
             let mlp_c_fc_bias = weight(&tensors, &format!("h.{}.mlp.c_fc.bias", idx,));
             let mlp_c_proj_weight = weight(&tensors, &format!("h.{}.mlp.c_proj.weight", idx,));
             let mlp_c_proj_bias = weight(&tensors, &format!("h.{}.mlp.c_proj.bias", idx,));
-
-            let input = out;
-            // ln2
-            lay_out.clear();
-            for (i, x) in input.chunks_exact(n_embd).enumerate() {
-                assert_eq!(lay_out.len(), i * n_embd, "line: {i}");
-                lay_out.extend(layer_norm(&x, ln2_w, ln2_b, n_embd));
-            }
-            //
-            let mut mlp_out = vec![0.0f32; n * n_embd];
-            mlp(
+            let lay_out = ln(&input, ln2_w, ln2_b, n_embd);
+            let mut mlp_out = mlp(
                 &lay_out,
                 mlp_c_fc_weight,
                 mlp_c_fc_bias,
                 mlp_c_proj_weight,
                 mlp_c_proj_bias,
                 n_embd,
-                &mut mlp_out,
             );
-            // residual connection
-            for (i, row) in input.chunks_exact(n_embd).enumerate() {
-                vec_add_inplace(row, &mut mlp_out[i * n_embd..(i + 1) * n_embd]);
-            }
+            residual(&input, &mut mlp_out, n_embd);
 
             let res: Vec<&[f32]> = mlp_out.chunks(n_embd).collect();
             let res = serde_json::json!(res);
@@ -329,6 +313,21 @@ fn main() {
     }
 }
 
+fn residual(input: &[f32], out: &mut [f32], n_embd: usize) {
+    for (i, row) in input.chunks_exact(n_embd).enumerate() {
+        vec_add_inplace(row, &mut out[i * n_embd..(i + 1) * n_embd]);
+    }
+}
+
+fn ln(input: &[f32], ln_w: &[f32], ln_b: &[f32], n_embd: usize) -> Vec<f32> {
+    let mut lay_out = Vec::with_capacity(input.len());
+    for (i, x) in input.chunks_exact(n_embd).enumerate() {
+        assert_eq!(lay_out.len(), i * n_embd, "line: {i}");
+        lay_out.extend(layer_norm(&x, ln_w, ln_b, n_embd));
+    }
+    lay_out
+}
+
 fn mlp(
     input: &[f32],         //  n x n_embd
     c_fc_weight: &[f32],   //  n_embd x 4*n_embd
@@ -336,9 +335,9 @@ fn mlp(
     c_proj_weight: &[f32], //  4*n_embd x n_embd
     c_proj_bias: &[f32],   //  1 x n_embed
     n_embd: usize,
-    out: &mut [f32], // n x n_embd
-) {
+) -> Vec<f32> {
     let n = input.len() / n_embd;
+    let mut out = vec![0.0f32; n * n_embd];
     let mut inner = vec![0.0f32; n * 4 * n_embd];
     linear(
         input,
@@ -354,11 +353,12 @@ fn mlp(
         &inner,
         c_proj_weight,
         c_proj_bias,
-        out,
+        &mut out,
         n,
         4 * n_embd,
         n_embd,
     );
+    out
 }
 
 fn calc_attention(
