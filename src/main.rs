@@ -49,7 +49,6 @@ fn dot_product(x: &[f32], y: &[f32]) -> f32 {
 // out [1, m]
 fn vec_mul_mat(x: &[f32], w: &[f32], out: &mut [f32], m: usize) {
     assert_eq!(x.len(), w.len() / m);
-    out.fill(0.0);
     for (i, &x_i) in x.iter().enumerate() {
         let w_row = &w[i * m..(i + 1) * m];
         for (o, &w_j) in out.iter_mut().zip(w_row) {
@@ -62,7 +61,6 @@ fn vec_mul_mat(x: &[f32], w: &[f32], out: &mut [f32], m: usize) {
 // y:   [m, n]
 fn mat_mul(x: &[f32], y: &[f32], out: &mut [f32], a: usize, m: usize, n: usize) {
     assert_eq!(x.len() / a, m);
-    out.fill(0.0);
     for i in 0..a {
         let x_i = &x[i * m..(i + 1) * m];
         let out_i = &mut out[i * n..(i + 1) * n];
@@ -88,15 +86,24 @@ fn vec_add_inplace(y: &[f32], out: &mut [f32]) {
 // w: a * m
 // b: 1 * m
 fn linear(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32], n: usize, a: usize, m: usize) {
+    assert_eq!(out.len(), m * n);
     mat_mul(x, w, out, n, a, m);
     for i in 0..n {
         vec_add_inplace(b, &mut out[i * m..(i + 1) * m]);
     }
 }
 
+fn gelu(row: &mut [f32]) {
+    use std::f32::consts::E;
+    use std::f32::consts::PI;
+    for x in row {
+        let y = (2.0 / PI).sqrt() * (*x + 0.044715 * (*x).powf(3.0));
+        *x = 0.5 * *x * (1. + ((2. / (1. + E.powf(-2. * y))) - 1.));
+    }
+}
+
 // out = x + y
 fn vec_add(x: &[f32], y: &[f32], out: &mut [f32]) {
-    out.fill(0.0);
     assert_eq!(x.len(), y.len());
     assert_eq!(out.len(), y.len());
     for ((o, a), b) in out.iter_mut().zip(x).zip(y) {
@@ -213,10 +220,41 @@ fn main() {
                 n_head,
                 &mut out,
             );
+            // residual connection
             for (i, row) in input.chunks_exact(n_embd).enumerate() {
                 vec_add_inplace(row, &mut out[i * n_embd..(i + 1) * n_embd]);
             }
-            let res: Vec<&[f32]> = out.chunks(n_embd).collect();
+            let ln2_w = weight(&tensors, &format!("h.{}.ln_{}.weight", idx, 2));
+            let ln2_b = weight(&tensors, &format!("h.{}.ln_{}.bias", idx, 2));
+            let mlp_c_fc_weight = weight(&tensors, &format!("h.{}.mlp.c_fc.weight", idx,));
+            let mlp_c_fc_bias = weight(&tensors, &format!("h.{}.mlp.c_fc.bias", idx,));
+            let mlp_c_proj_weight = weight(&tensors, &format!("h.{}.mlp.c_proj.weight", idx,));
+            let mlp_c_proj_bias = weight(&tensors, &format!("h.{}.mlp.c_proj.bias", idx,));
+
+            let input = out;
+            // ln2
+            lay_out.clear();
+            for (i, x) in input.chunks_exact(n_embd).enumerate() {
+                assert_eq!(lay_out.len(), i * n_embd, "line: {i}");
+                lay_out.extend(layer_norm(&x, ln2_w, ln2_b, n_embd));
+            }
+            //
+            let mut mlp_out = vec![0.0f32; n * n_embd];
+            mlp(
+                &lay_out,
+                mlp_c_fc_weight,
+                mlp_c_fc_bias,
+                mlp_c_proj_weight,
+                mlp_c_proj_bias,
+                n_embd,
+                &mut mlp_out,
+            );
+            // residual connection
+            for (i, row) in input.chunks_exact(n_embd).enumerate() {
+                vec_add_inplace(row, &mut mlp_out[i * n_embd..(i + 1) * n_embd]);
+            }
+
+            let res: Vec<&[f32]> = mlp_out.chunks(n_embd).collect();
             let res = serde_json::json!(res);
             println!("{}", res);
         }
@@ -289,6 +327,38 @@ fn main() {
             process::exit(1);
         }
     }
+}
+
+fn mlp(
+    input: &[f32],         //  n x n_embd
+    c_fc_weight: &[f32],   //  n_embd x 4*n_embd
+    c_fc_bias: &[f32],     //  1      x 4*n_embd
+    c_proj_weight: &[f32], //  4*n_embd x n_embd
+    c_proj_bias: &[f32],   //  1 x n_embed
+    n_embd: usize,
+    out: &mut [f32], // n x n_embd
+) {
+    let n = input.len() / n_embd;
+    let mut inner = vec![0.0f32; n * 4 * n_embd];
+    linear(
+        input,
+        c_fc_weight,
+        c_fc_bias,
+        &mut inner,
+        n,
+        n_embd,
+        4 * n_embd,
+    );
+    gelu(&mut inner);
+    linear(
+        &inner,
+        c_proj_weight,
+        c_proj_bias,
+        out,
+        n,
+        4 * n_embd,
+        n_embd,
+    );
 }
 
 fn calc_attention(
