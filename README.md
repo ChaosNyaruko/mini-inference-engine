@@ -64,3 +64,9 @@ curl -L -o model.safetensors https://huggingface.co/openai-community/gpt2/resolv
 
 That stage's instructions list the `config.json`, `ids.json`, and `tokens.json`
 to run it with.
+
+# Reminders for perfs
+`mem::swap()`
+
+`If you ever do need two mutable views into the same buffer, split_at_mut is the tool, but for residuals you don't need it — separate buffers plus sequential borrows are enough.`
+
