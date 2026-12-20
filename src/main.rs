@@ -177,14 +177,129 @@ fn load_tensors(path: &str) -> HashMap<String, Tensor> {
     tensors
 }
 
+struct Config {
+    n_embd: usize,
+    n_head: usize,
+    n_layer: usize,
+}
+
+struct Model {
+    config: Config,
+    tensors: HashMap<String, Tensor>,
+}
+
+impl Model {
+    fn embed(&self, ids: &[usize]) -> (Vec<f32>, usize) {
+        let wpe = tensor(&self.tensors, "wpe.weight");
+        let wte = tensor(&self.tensors, "wte.weight");
+        let n_embd = wpe.cols();
+        let mut out = vec![0.0f32; ids.len() * n_embd];
+        for (pos, (&id, row)) in ids.iter().zip(out.chunks_exact_mut(n_embd)).enumerate() {
+            let pos_row = wpe.get_row(pos);
+            let token_row = wte.get_row(id);
+            vec_add(pos_row, token_row, row);
+        }
+        (out, n_embd)
+    }
+
+    fn block(&self, input: &[f32], idx: usize) -> Vec<f32> {
+        let n_embd = self.config.n_embd;
+        let n_head = self.config.n_head;
+        let n = input.len() / n_embd;
+        let c_atten_weight = weight(&self.tensors, &format!("h.{}.attn.c_attn.weight", idx));
+        let c_atten_bias = weight(&self.tensors, &format!("h.{}.attn.c_attn.bias", idx));
+        let c_proj_weight = weight(&self.tensors, &format!("h.{}.attn.c_proj.weight", idx));
+        let c_proj_bias = weight(&self.tensors, &format!("h.{}.attn.c_proj.bias", idx));
+        let ln1_w = weight(&self.tensors, &format!("h.{}.ln_{}.weight", idx, 1));
+        let ln1_b = weight(&self.tensors, &format!("h.{}.ln_{}.bias", idx, 1));
+        let lay_out = ln(&input, ln1_w, ln1_b, n_embd);
+        assert_eq!(lay_out.len(), n * n_embd);
+        let mut attn = calc_attention(
+            &lay_out,
+            c_atten_weight,
+            c_atten_bias,
+            c_proj_weight,
+            c_proj_bias,
+            n_embd,
+            n_head,
+        );
+        // residual connection
+        residual(&input, &mut attn, n_embd);
+
+        //  the MLP part
+        let input = attn;
+        let ln2_w = weight(&self.tensors, &format!("h.{}.ln_{}.weight", idx, 2));
+        let ln2_b = weight(&self.tensors, &format!("h.{}.ln_{}.bias", idx, 2));
+        let mlp_c_fc_weight = weight(&self.tensors, &format!("h.{}.mlp.c_fc.weight", idx,));
+        let mlp_c_fc_bias = weight(&self.tensors, &format!("h.{}.mlp.c_fc.bias", idx,));
+        let mlp_c_proj_weight = weight(&self.tensors, &format!("h.{}.mlp.c_proj.weight", idx,));
+        let mlp_c_proj_bias = weight(&self.tensors, &format!("h.{}.mlp.c_proj.bias", idx,));
+        let lay_out = ln(&input, ln2_w, ln2_b, n_embd);
+        let mut mlp_out = mlp(
+            &lay_out,
+            mlp_c_fc_weight,
+            mlp_c_fc_bias,
+            mlp_c_proj_weight,
+            mlp_c_proj_bias,
+            n_embd,
+        );
+        residual(&input, &mut mlp_out, n_embd);
+        mlp_out
+    }
+
+    fn blocks(&self, input: &[f32]) -> Vec<f32> {
+        let n_layer = self.config.n_layer;
+        let mut inner = input.to_vec();
+        for idx in 0..n_layer {
+            // TODO: more rust-ish?
+            inner = self.block(&inner, idx);
+        }
+        inner
+    }
+
+    fn logits(&self, input: &[f32]) -> Vec<f32> {
+        let ln_w = weight(&self.tensors, "ln_f.weight");
+        let ln_b = weight(&self.tensors, "ln_f.bias");
+        let last_row = &input.chunks(self.config.n_embd).last().unwrap();
+        let l = layer_norm(last_row, ln_w, ln_b, self.config.n_embd);
+
+        let wte = weight(&self.tensors, "wte.weight"); // ~ 50000 * n_embd
+        let tokens = wte.chunks(self.config.n_embd);
+        tokens.map(|t| dot_product(&l, t)).collect()
+    }
+}
+
 fn main() {
     // You can use print statements as follows for debugging, they'll be visible when running tests.
     // eprintln!("Logs from your program will appear here!");
 
     let args: Vec<String> = env::args().collect();
     match args[1].as_str() {
+        "logits" => {
+            let tensors = load_tensors(&args[2]);
+            let config = fs::read(&args[3]).unwrap();
+            let config: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(&config).unwrap();
+            let n_embd = config.get("n_embd").unwrap().as_u64().unwrap() as usize;
+            let n_head = config.get("n_head").unwrap().as_u64().unwrap() as usize;
+            let n_layer = config.get("n_layer").unwrap().as_u64().unwrap() as usize;
+            let config = Config {
+                n_embd,
+                n_head,
+                n_layer,
+            };
+            let ids = fs::read(&args[4]).unwrap();
+            let ids: Vec<usize> = serde_json::from_slice(&ids).unwrap();
+            let model = Model { tensors, config };
+            let (input, x) = model.embed(&ids);
+            assert_eq!(x, model.config.n_embd);
+            let blocks_out = model.blocks(&input);
+            assert_eq!(blocks_out.len(), ids.len() * model.config.n_embd);
+            let logits_out = model.logits(&blocks_out);
+            let res = serde_json::json!(logits_out);
+            println!("{}", res);
+        }
         "block" => {
-            // TODO: do not repeat yourself
             let tensors = load_tensors(&args[2]);
             let config = fs::read(&args[3]).unwrap();
             let config: serde_json::Map<String, serde_json::Value> =
@@ -192,52 +307,19 @@ fn main() {
             let idx: usize = args[4].parse().unwrap();
             let input = fs::read(&args[5]).unwrap();
             let input: Vec<Vec<f32>> = serde_json::from_slice(&input).unwrap();
-            let n = input.len();
             let n_embd = config.get("n_embd").unwrap().as_u64().unwrap() as usize;
             let n_head = config.get("n_head").unwrap().as_u64().unwrap() as usize;
             assert_eq!(input[0].len(), n_embd);
             let input: Vec<f32> = input.into_iter().flatten().collect();
-            let mut out = vec![0.0f32; n * n_embd];
-            let c_atten_weight = weight(&tensors, &format!("h.{}.attn.c_attn.weight", idx));
-            let c_atten_bias = weight(&tensors, &format!("h.{}.attn.c_attn.bias", idx));
-            let c_proj_weight = weight(&tensors, &format!("h.{}.attn.c_proj.weight", idx));
-            let c_proj_bias = weight(&tensors, &format!("h.{}.attn.c_proj.bias", idx));
-            let ln1_w = weight(&tensors, &format!("h.{}.ln_{}.weight", idx, 1));
-            let ln1_b = weight(&tensors, &format!("h.{}.ln_{}.bias", idx, 1));
-            let lay_out = ln(&input, ln1_w, ln1_b, n_embd);
-            assert_eq!(lay_out.len(), n * n_embd);
-            calc_attention(
-                &lay_out,
-                c_atten_weight,
-                c_atten_bias,
-                c_proj_weight,
-                c_proj_bias,
-                n_embd,
-                n_head,
-                &mut out,
-            );
-            // residual connection
-            residual(&input, &mut out, n_embd);
-
-            //  the MLP part
-            let input = out;
-            let ln2_w = weight(&tensors, &format!("h.{}.ln_{}.weight", idx, 2));
-            let ln2_b = weight(&tensors, &format!("h.{}.ln_{}.bias", idx, 2));
-            let mlp_c_fc_weight = weight(&tensors, &format!("h.{}.mlp.c_fc.weight", idx,));
-            let mlp_c_fc_bias = weight(&tensors, &format!("h.{}.mlp.c_fc.bias", idx,));
-            let mlp_c_proj_weight = weight(&tensors, &format!("h.{}.mlp.c_proj.weight", idx,));
-            let mlp_c_proj_bias = weight(&tensors, &format!("h.{}.mlp.c_proj.bias", idx,));
-            let lay_out = ln(&input, ln2_w, ln2_b, n_embd);
-            let mut mlp_out = mlp(
-                &lay_out,
-                mlp_c_fc_weight,
-                mlp_c_fc_bias,
-                mlp_c_proj_weight,
-                mlp_c_proj_bias,
-                n_embd,
-            );
-            residual(&input, &mut mlp_out, n_embd);
-
+            let model = Model {
+                tensors,
+                config: Config {
+                    n_embd,
+                    n_head,
+                    n_layer: 1,
+                },
+            };
+            let mlp_out = model.block(&input, idx);
             let res: Vec<&[f32]> = mlp_out.chunks(n_embd).collect();
             let res = serde_json::json!(res);
             println!("{}", res);
@@ -251,17 +333,15 @@ fn main() {
             let idx: usize = args[4].parse().unwrap();
             let input = fs::read(&args[5]).unwrap();
             let input: Vec<Vec<f32>> = serde_json::from_slice(&input).unwrap();
-            let n = input.len();
             let n_embd = config.get("n_embd").unwrap().as_u64().unwrap() as usize;
             let n_head = config.get("n_head").unwrap().as_u64().unwrap() as usize;
             assert_eq!(input[0].len(), n_embd);
             let input: Vec<f32> = input.into_iter().flatten().collect();
-            let mut out = vec![0.0f32; n * n_embd];
             let c_atten_weight = weight(&tensors, &format!("h.{}.attn.c_attn.weight", idx));
             let c_atten_bias = weight(&tensors, &format!("h.{}.attn.c_attn.bias", idx));
             let c_proj_weight = weight(&tensors, &format!("h.{}.attn.c_proj.weight", idx));
             let c_proj_bias = weight(&tensors, &format!("h.{}.attn.c_proj.bias", idx));
-            calc_attention(
+            let attn = calc_attention(
                 &input,
                 c_atten_weight,
                 c_atten_bias,
@@ -269,9 +349,8 @@ fn main() {
                 c_proj_bias,
                 n_embd,
                 n_head,
-                &mut out,
             );
-            let res: Vec<&[f32]> = out.chunks(n_embd).collect();
+            let res: Vec<&[f32]> = attn.chunks(n_embd).collect();
             let res = serde_json::json!(res);
             println!("{}", res);
         }
@@ -279,10 +358,16 @@ fn main() {
             let tensors = load_tensors(&args[2]);
             let ids = fs::read(&args[3]).unwrap();
             let ids: Vec<usize> = serde_json::from_slice(&ids).unwrap();
-            let wpe = tensor(&tensors, "wpe.weight");
-            let wte = tensor(&tensors, "wte.weight");
-            let out = embedding(wte, wpe, &ids);
-            let n_embd = wpe.cols();
+
+            let model = Model {
+                tensors,
+                config: Config {
+                    n_embd: 0,
+                    n_head: 0,
+                    n_layer: 0,
+                },
+            };
+            let (out, n_embd) = model.embed(&ids);
             let rows: Vec<&[f32]> = out.chunks(n_embd).collect();
             let x_json = serde_json::json!(rows);
             println!("{}", x_json);
@@ -369,10 +454,9 @@ fn calc_attention(
     c_proj_bias: &[f32],    //  1 x embed
     n_embd: usize,
     n_head: usize,
-    attn: &mut [f32], // rows x n_embd
-) {
-    attn.fill(0.0);
-    let n = attn.len() / n_embd;
+) -> Vec<f32> {
+    let n = embeddings.len() / n_embd;
+    let mut attn = vec![0.0f32; n * n_embd]; // rows x n_embd
     let mut qkv = vec![0.0f32; n * 3 * n_embd];
     linear(
         embeddings,
@@ -418,17 +502,7 @@ fn calc_attention(
             n_embd,
         );
     }
-}
-
-fn embedding(wte: &Tensor, wpe: &Tensor, ids: &[usize]) -> Vec<f32> {
-    let n_embd = wpe.cols();
-    let mut out = vec![0.0f32; ids.len() * n_embd];
-    for (pos, (&id, row)) in ids.iter().zip(out.chunks_exact_mut(n_embd)).enumerate() {
-        let pos_row = wpe.get_row(pos);
-        let token_row = wte.get_row(id);
-        vec_add(pos_row, token_row, row);
-    }
-    out
+    attn
 }
 
 fn weight<'a>(tensors: &'a HashMap<String, Tensor>, name: &str) -> &'a [f32] {
